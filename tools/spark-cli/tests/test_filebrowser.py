@@ -114,3 +114,73 @@ def test_placeholder_config_never_has_a_known_automation_secret(make_settings):
         texts.append(filebrowser.config_path(settings.volumes_dir).read_text())
     secrets = [t.split("adminGroup: spark-automation")[0].rsplit('secret: "', 1)[1] for t in texts]
     assert secrets[0] != secrets[1] and len(secrets[0]) >= 40
+
+
+def test_delete_user_calls_delete_and_treats_404_as_absent():
+    import httpx
+
+    seen: list[tuple[str, str, str | None]] = []
+    existing = {"bob"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-jwt-assertion")
+        username = request.url.params.get("username")
+        seen.append((request.method, request.url.path, username))
+        if username in existing:
+            existing.remove(username)
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://filebrowser:80")
+    client = filebrowser.FileBrowserClient(http, "auto-s3cret")
+
+    assert client.delete_user("bob") is True
+    assert client.delete_user("bob") is False
+    assert seen == [
+        ("DELETE", "/files/api/users", "bob"),
+        ("DELETE", "/files/api/users", "bob"),
+    ]
+
+
+def test_delete_user_protects_service_user():
+    import httpx
+
+    called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://filebrowser:80")
+    client = filebrowser.FileBrowserClient(http, "auto-s3cret")
+
+    with pytest.raises(SparkError, match="spark-cli"):
+        client.delete_user("spark-cli")
+    with pytest.raises(SparkError, match="spark-cli"):
+        client.delete_user("SPARK-CLI")
+    assert called is False
+
+
+def test_delete_user_surfaces_unreachable_and_server_errors():
+    import httpx
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    client = filebrowser.FileBrowserClient(
+        httpx.Client(transport=httpx.MockTransport(broken), base_url="http://filebrowser:80"),
+        "auto-s3cret",
+    )
+    with pytest.raises(SparkError, match="Cannot reach FileBrowser"):
+        client.delete_user("bob")
+
+    client_500 = filebrowser.FileBrowserClient(
+        httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(500, text="boom")),
+            base_url="http://filebrowser:80",
+        ),
+        "auto-s3cret",
+    )
+    with pytest.raises(SparkError, match="FileBrowser DELETE /files/api/users failed: 500"):
+        client_500.delete_user("bob")

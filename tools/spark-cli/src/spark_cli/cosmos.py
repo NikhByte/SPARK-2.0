@@ -215,6 +215,21 @@ class CosmosClient:
     def delete_user(self, nickname: str) -> None:
         self._call("DELETE", f"/users/{nickname}")
 
+    def list_api_tokens(self) -> list[dict]:
+        """Configured API tokens without hashes (`GET /api-tokens` returns `{name: entry}`;
+        configapi/api_tokens.go)."""
+        data = self._call("GET", "/api-tokens") or {}
+        if isinstance(data, list):
+            return data
+        return [
+            {**entry, "name": entry.get("name") or name}
+            for name, entry in data.items()
+            if isinstance(entry, dict)
+        ]
+
+    def delete_api_token(self, name: str) -> None:
+        self._call("DELETE", "/api-tokens", json={"name": name})
+
 
 def _contains(current: Any, wanted: Any) -> bool:
     """True when every key in `wanted` has the same value in `current`, recursing into dicts."""
