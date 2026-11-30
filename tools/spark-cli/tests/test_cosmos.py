@@ -202,3 +202,34 @@ def test_restart_reports_a_refusal():
     )
     with pytest.raises(CosmosError):
         cosmos.restart()
+
+
+def test_list_and_delete_api_tokens():
+    tokens = {
+        "provisioning-token": {
+            "name": "provisioning-token",
+            "owner": "arun",
+            "tokenSuffix": "s_tok",
+        },
+        "bob-cli": {
+            "name": "bob-cli",
+            "owner": "bob",
+            "tokenSuffix": "abc12",
+        },
+    }
+    cosmos, fake = client(
+        {
+            ("GET", "/cosmos/api/api-tokens"): ok(tokens),
+            ("DELETE", "/cosmos/api/api-tokens"): ok(None),
+        }
+    )
+    listed = cosmos.list_api_tokens()
+    assert {t["name"]: t["owner"] for t in listed} == {
+        "provisioning-token": "arun",
+        "bob-cli": "bob",
+    }
+    cosmos.delete_api_token("bob-cli")
+    delete_req = fake.requests[-1]
+    assert delete_req.method == "DELETE"
+    assert delete_req.url.path == "/cosmos/api/api-tokens"
+    assert json.loads(delete_req.content) == {"name": "bob-cli"}

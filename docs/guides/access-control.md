@@ -15,9 +15,9 @@ docker compose run --rm spark user remove bob         # asks first
 `user add` prints an **invite link**. Send it privately: whoever opens it first chooses the
 password. It works once and expires after 7 days. If it expires, remove the account and add it again.
 
-Removing an account keeps that person's files (`SPARK_DATA/users/<name>`) and FileBrowser's own
-record of them. If someone else later gets the same name, they see those files, so delete them
-(Files → Settings → User management, and the folder) unless the same person is coming back.
+Removing an account revokes that person's Cosmos and FileBrowser access (sessions, share links and
+API tokens) while keeping their files in `SPARK_DATA/users/<name>`. If someone else later gets the
+same name, they see that folder, so delete it unless the same person is coming back.
 
 The owner account made by setup cannot be removed, and neither can the last admin.
 

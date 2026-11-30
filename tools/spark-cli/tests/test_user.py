@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from datetime import UTC, datetime
@@ -5,10 +6,13 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
+from spark_cli import seed
 from spark_cli.cli import build_parser
 from spark_cli.commands import user
 from spark_cli.cosmos import CosmosClient
+from spark_cli.docker_api import DockerClient
 from spark_cli.errors import SparkError
+from spark_cli.filebrowser import FileBrowserClient
 from spark_cli.state import State
 
 HOST = "spark.example.com"
@@ -27,15 +31,24 @@ def account(nickname, role=1, registered=True, **extra):
 
 
 class FakeCosmosUsers:
-    """Cosmos v0.23.4 /users and /status (user/create.go, system.go)."""
+    """Cosmos v0.23.4 /users, /api-tokens and /status (user/create.go, configapi/api_tokens.go)."""
 
     def __init__(self, users=None, licence=5):
         self.users = users if users is not None else [account("arun", role=2)]
+        self.tokens: dict[str, dict] = {
+            "provisioning-token": {
+                "name": "provisioning-token",
+                "owner": "arun",
+                "tokenSuffix": "s_tok",
+            }
+        }
         self.licence = licence
         self.host = HOST
         self.full = False  # answer every create with UC014, whatever /status says
         self.created: list[dict] = []
         self.deleted: list[str] = []
+        self.deleted_tokens: list[str] = []
+        self.events: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["host"] == self.host
@@ -54,7 +67,20 @@ class FakeCosmosUsers:
             self.users.append(account(body["nickname"], body["role"], registered=False))
             return ok({"registerKey": "k3yABC", "registerKeyExp": "2026-11-05T10:00:00Z"})
         if path.startswith("/users/") and request.method == "DELETE":
-            self.deleted.append(path.removeprefix("/users/"))
+            nickname = path.removeprefix("/users/")
+            self.deleted.append(nickname)
+            self.events.append(f"cosmos:delete_user:{nickname}")
+            return ok(None)
+        if path == "/api-tokens" and request.method == "GET":
+            return ok(self.tokens)
+        if path == "/api-tokens" and request.method == "DELETE":
+            name = json.loads(request.content)["name"]
+            if name not in self.tokens:
+                error = {"status": "error", "message": "Token not found", "code": "AT022"}
+                return httpx.Response(404, json=error)
+            del self.tokens[name]
+            self.deleted_tokens.append(name)
+            self.events.append(f"cosmos:delete_token:{name}")
             return ok(None)
         raise AssertionError(f"unexpected {request.method} {path}")
 
@@ -254,3 +280,187 @@ def test_account_status_uses_the_dashboards_rules():
     assert user.account_status(account("a", registered=False), now) == "invite pending"
     expired = account("a", registered=False, registerKeyExp="2026-10-01T00:00:00Z")
     assert user.account_status(expired, now) == "invite expired"
+
+
+def test_invite_link_includes_http_port_on_localhost(make_settings, cosmos, capsys):
+    settings = make_settings(hostname="", http_port="8080")
+    state = State(settings.state_dir)
+    state.set("setup.hostname", "localhost")
+    state.set("cosmos.admin_token", "cosmos_tok")
+    cosmos.host = "localhost"
+
+    assert spark(settings, "add", "bob") == 0
+    out = capsys.readouterr().out
+    assert "http://localhost:8080/cosmos-ui/register?t=2&nickname=bob&key=k3yABC" in out
+
+    custom = make_settings(hostname="", http_port="18080")
+    assert spark(custom, "add", "carol") == 0
+    assert "http://localhost:18080/cosmos-ui/register?t=2&nickname=carol&key=k3yABC" in (
+        capsys.readouterr().out
+    )
+
+
+def test_quick_tunnel_rotation_stops_commands_before_changes(make_settings, cosmos, monkeypatch):
+    class FakeQuickTunnelDocker:
+        def __init__(self, url: str):
+            self.url = url
+
+        def find_container(self, service: str):
+            assert service == "quick-tunnel"
+            return {"Id": "qt-id", "State": "running"}
+
+        def started_at(self, container_id: str) -> int:
+            assert container_id == "qt-id"
+            return 1_700_000_000
+
+        def logs(self, container_id: str, tail: int = 500, since: int = 0) -> str:
+            assert (container_id, since) == ("qt-id", 1_700_000_000)
+            return f"INF |  {self.url}  |"
+
+    old_host = "old-tunnel.trycloudflare.com"
+    new_host = "new-tunnel.trycloudflare.com"
+    settings = make_settings(hostname="", compose_profiles=("quick-tunnel",))
+    state = State(settings.state_dir)
+    state.set("setup.hostname", old_host)
+    state.set("cosmos.admin_token", "cosmos_tok")
+    cosmos.host = old_host
+    cosmos.users.append(account("bob"))
+
+    fake_docker = FakeQuickTunnelDocker(f"https://{new_host}")
+    monkeypatch.setattr(DockerClient, "from_socket", staticmethod(lambda *_: fake_docker))
+
+    for argv in (("add", "carol"), ("list",), ("remove", "bob", "--yes")):
+        with pytest.raises(SparkError, match=new_host) as exc:
+            spark(settings, *argv)
+        assert "spark setup" in exc.value.hint
+    assert cosmos.created == []
+    assert cosmos.deleted == []
+
+    fake_docker.url = f"https://{old_host}"
+    assert spark(settings, "add", "carol") == 0
+    assert len(cosmos.created) == 1
+
+
+def test_remove_revokes_filebrowser_and_personal_tokens_before_cosmos_user(
+    settings, cosmos, monkeypatch, capsys
+):
+    State(settings.state_dir).set("filebrowser.automation_secret", "auto-s3cret")
+    cosmos.users.append(account("carol", role=2))
+    cosmos.tokens.update(
+        {
+            "carol-cli": {"name": "carol-cli", "owner": "carol", "tokenSuffix": "11111"},
+            "carol-ci": {"name": "carol-ci", "owner": "Carol", "tokenSuffix": "22222"},
+            "arun-personal": {"name": "arun-personal", "owner": "arun", "tokenSuffix": "33333"},
+            # Even if a replacement admin token in state belonged to carol, keep it alive.
+            "spark-recovery": {"name": "spark-recovery", "owner": "carol", "tokenSuffix": "s_tok"},
+        }
+    )
+    config_path = seed.config_path(settings.volumes_dir)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        json.dumps(
+            {
+                "APITokens": {
+                    "provisioning-token": {"tokenHash": "other"},
+                    "carol-cli": {"tokenHash": "h1"},
+                    "carol-ci": {"tokenHash": "h2"},
+                    "arun-personal": {"tokenHash": "h3"},
+                    "spark-recovery": {
+                        "tokenHash": hashlib.sha256(b"cosmos_tok").hexdigest(),
+                    },
+                }
+            }
+        )
+    )
+
+    fb_users = {"carol"}
+
+    def fb_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-jwt-assertion")
+        assert request.method == "DELETE" and request.url.path == "/files/api/users"
+        name = request.url.params["username"]
+        cosmos.events.append(f"fb:delete_user:{name}")
+        if name in fb_users:
+            fb_users.remove(name)
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        FileBrowserClient,
+        "from_settings",
+        staticmethod(
+            lambda s, secret: FileBrowserClient(
+                httpx.Client(
+                    transport=httpx.MockTransport(fb_handler), base_url="http://filebrowser:80"
+                ),
+                secret,
+            )
+        ),
+    )
+
+    user_dir = settings.data_dir / "users" / "carol"
+    user_dir.mkdir(parents=True)
+    (user_dir / "keep.txt").write_text("precious")
+
+    assert spark(settings, "remove", "Carol", "--yes") == 0
+    assert fb_users == set()
+    assert cosmos.deleted_tokens == ["carol-cli", "carol-ci"]
+    assert set(cosmos.tokens) == {"provisioning-token", "arun-personal", "spark-recovery"}
+    assert cosmos.deleted == ["carol"]
+    assert cosmos.events == [
+        "fb:delete_user:carol",
+        "cosmos:delete_token:carol-cli",
+        "cosmos:delete_token:carol-ci",
+        "cosmos:delete_user:carol",
+    ]
+    assert (user_dir / "keep.txt").read_text() == "precious"
+    out = capsys.readouterr().out
+    assert "FileBrowser access is revoked" in out
+    assert "SPARK_DATA/users/carol" in out
+
+
+def test_remove_pending_invitee_succeeds_when_absent_in_filebrowser(settings, cosmos, monkeypatch):
+    State(settings.state_dir).set("filebrowser.automation_secret", "auto-s3cret")
+    cosmos.users.append(account("bob", registered=False))
+    monkeypatch.setattr(
+        FileBrowserClient,
+        "from_settings",
+        staticmethod(
+            lambda s, secret: FileBrowserClient(
+                httpx.Client(
+                    transport=httpx.MockTransport(lambda _: httpx.Response(404)),
+                    base_url="http://filebrowser:80",
+                ),
+                secret,
+            )
+        ),
+    )
+    assert spark(settings, "remove", "bob", "--yes") == 0
+    assert cosmos.deleted == ["bob"]
+
+
+def test_remove_fails_closed_before_cosmos_delete_when_filebrowser_unreachable(
+    settings, cosmos, monkeypatch
+):
+    State(settings.state_dir).set("filebrowser.automation_secret", "auto-s3cret")
+    cosmos.users.append(account("bob"))
+    cosmos.tokens["bob-tok"] = {"name": "bob-tok", "owner": "bob", "tokenSuffix": "99999"}
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(
+        FileBrowserClient,
+        "from_settings",
+        staticmethod(
+            lambda s, secret: FileBrowserClient(
+                httpx.Client(transport=httpx.MockTransport(down), base_url="http://filebrowser:80"),
+                secret,
+            )
+        ),
+    )
+    with pytest.raises(SparkError, match="Cannot reach FileBrowser"):
+        spark(settings, "remove", "bob", "--yes")
+    assert cosmos.deleted_tokens == []
+    assert cosmos.deleted == []
+    assert "bob-tok" in cosmos.tokens

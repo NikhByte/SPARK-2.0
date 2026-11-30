@@ -7,6 +7,8 @@ once 5 exist, pending invites included (409, code UC014)."""
 
 import argparse
 import contextlib
+import hashlib
+import json
 import re
 import sqlite3
 import sys
@@ -15,13 +17,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
-from spark_cli import output
+from spark_cli import output, seed
 from spark_cli.errors import SparkError
 from spark_cli.settings import Settings, public_url
 from spark_cli.state import State
 
 if TYPE_CHECKING:
     from spark_cli.cosmos import CosmosClient
+    from spark_cli.docker_api import DockerClient
+    from spark_cli.filebrowser import FileBrowserClient
 
 NICKNAME = re.compile(r"[A-Za-z0-9]{3,32}")
 EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
@@ -90,7 +94,7 @@ def run_add(args: argparse.Namespace, settings: Settings) -> int:
     output.info(f"Send this invite link to {nickname} privately (a direct message, not a group).")
     output.info("Whoever opens it first chooses the password:")
     print()
-    output.info(invite_link(hostname, nickname, key))
+    output.info(invite_link(hostname, nickname, key, settings.http_port))
     print()
     output.info(f"It works once and expires {when} ({INVITE_DAYS} days). If it expires unused:")
     output.info(f"spark user remove {nickname} --yes, then spark user add {nickname} again.")
@@ -141,11 +145,19 @@ def run_remove(args: argparse.Namespace, settings: Settings) -> int:
         output.info("Nothing removed.")
         return 1
 
+    fb = connect_filebrowser(settings, state)
+    if fb is not None:
+        fb.delete_user(nickname)
+    revoke_api_tokens(cosmos, nickname, settings, str(state.get("cosmos.admin_token") or ""))
     cosmos.delete_user(nickname)
     output.ok(f"Removed account '{nickname}'.")
-    output.info(f"Their files stay in SPARK_DATA/users/{nickname}, and FileBrowser keeps its own")
-    output.info("record of them (Files > Settings > User management). Anyone added later as")
-    output.info(f"'{nickname}' gets both, so delete them unless the same person is coming back.")
+    output.info(
+        f"Their FileBrowser access is revoked, and their files stay in SPARK_DATA/users/{nickname}."
+    )
+    output.info(
+        f"Anyone added later as '{nickname}' sees that folder, so delete it unless the same "
+        "person is coming back."
+    )
     return 0
 
 
@@ -162,18 +174,38 @@ def validate_nickname(name: str) -> str:
     return nickname
 
 
-def public_hostname(settings: Settings, state: State) -> str:
+def public_hostname(settings: Settings, state: State, docker: "DockerClient | None" = None) -> str:
     """The hostname Cosmos answers on and invite links point at. Quick-tunnel mode uses the one
     `spark setup` read from the tunnel logs, since SPARK_HOSTNAME is not used there."""
     saved = str(state.get("setup.hostname") or "")
     if not saved:
         raise SparkError("SPARK is not set up yet.", hint="docker compose run --rm spark setup")
-    if settings.hostname and not settings.quick_tunnel and settings.hostname != saved:
+    if settings.quick_tunnel:
+        current = live_quick_tunnel_hostname(settings, docker)
+        if current and current != saved:
+            raise SparkError(
+                f"The quick tunnel is now {current}, but Cosmos was set up for {saved}.",
+                hint="Run docker compose run --rm spark setup first; "
+                "it moves Cosmos to the new name.",
+            )
+    elif settings.hostname and settings.hostname != saved:
         raise SparkError(
             f"SPARK_HOSTNAME is {settings.hostname}, but Cosmos was set up for {saved}.",
             hint="Run docker compose run --rm spark setup first; it moves Cosmos to the new name.",
         )
     return saved
+
+
+def live_quick_tunnel_hostname(settings: Settings, docker: "DockerClient | None" = None) -> str:
+    from spark_cli.commands.setup import quick_tunnel_address
+    from spark_cli.docker_api import DockerClient
+
+    client = docker or DockerClient.from_socket(settings.docker_socket, settings.project)
+    try:
+        container = client.find_container("quick-tunnel")
+    except SparkError:
+        return ""
+    return quick_tunnel_address(client, container["Id"]) if container else ""
 
 
 def connect(settings: Settings, state: State, hostname: str) -> "CosmosClient":
@@ -188,10 +220,66 @@ def connect(settings: Settings, state: State, hostname: str) -> "CosmosClient":
     return CosmosClient.from_settings(settings, token=token, hostname=hostname)
 
 
-def invite_link(hostname: str, nickname: str, register_key: str) -> str:
+def connect_filebrowser(settings: Settings, state: State) -> "FileBrowserClient | None":
+    secret = str(state.get("filebrowser.automation_secret") or "")
+    if not secret:
+        if state.get("filebrowser.client_secret") or state.get("filebrowser.hostname"):
+            raise SparkError(
+                "FileBrowser is set up, but SPARK has no automation secret for it.",
+                hint="Run docker compose run --rm spark setup first.",
+            )
+        return None
+    from spark_cli.filebrowser import FileBrowserClient
+
+    return FileBrowserClient.from_settings(settings, secret)
+
+
+def revoke_api_tokens(
+    cosmos: "CosmosClient", nickname: str, settings: Settings, admin_token: str
+) -> None:
+    from spark_cli.cosmos import CosmosError
+
+    protected, exact_hashes = _protected_token_names(settings, admin_token)
+    for entry in cosmos.list_api_tokens():
+        name = str(entry.get("name") or "")
+        owner = str(entry.get("owner") or "").strip().lower()
+        if not name or owner != nickname or name in protected:
+            continue
+        suffix = str(entry.get("tokenSuffix") or "")
+        if not exact_hashes and suffix and len(admin_token) >= 5 and admin_token.endswith(suffix):
+            continue
+        try:
+            cosmos.delete_api_token(name)
+        except CosmosError as exc:
+            if exc.status != 404:
+                raise
+
+
+def _protected_token_names(settings: Settings, admin_token: str) -> tuple[set[str], bool]:
+    """Never delete SPARK's provisioning token (`newInstall.go` names it `provisioning-token`; if
+    replaced manually, match its SHA-256 hash in `cosmos.config.json`)."""
+    protected = {"provisioning-token"}
+    if not admin_token:
+        return protected, False
+    try:
+        config = json.loads(seed.config_path(settings.volumes_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return protected, False
+    tokens = config.get("APITokens") if isinstance(config, dict) else None
+    if not isinstance(tokens, dict):
+        return protected, False
+    digest = hashlib.sha256(admin_token.encode()).hexdigest()
+    for name, entry in tokens.items():
+        if isinstance(entry, dict) and entry.get("tokenHash") == digest:
+            protected.add(str(name))
+    return protected, True
+
+
+def invite_link(hostname: str, nickname: str, register_key: str, http_port: str = "8080") -> str:
     """The same link Cosmos's dashboard hands out (usermanagement.jsx `sendlink`, form type 2)."""
+    base = f"http://localhost:{http_port}" if hostname == "localhost" else public_url(hostname)
     query = urlencode({"t": "2", "nickname": nickname, "key": register_key})
-    return f"{public_url(hostname)}/cosmos-ui/register?{query}"
+    return f"{base}/cosmos-ui/register?{query}"
 
 
 def account_limit(status: dict[str, Any]) -> int:

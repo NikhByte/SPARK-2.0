@@ -179,3 +179,10 @@ class FileBrowserClient:
     def update_user(self, username: str, fields: dict[str, Any]) -> None:
         payload = {"which": sorted(fields), "data": fields}
         self._call("PATCH", "/files/api/users", params={"username": username}, json=payload)
+
+    def delete_user(self, username: str) -> bool:
+        """Delete a FileBrowser user (`internal/web/users.go` userDeleteHandler); False on 404."""
+        if username.strip().lower() == SERVICE_USER:
+            raise SparkError(f"Cannot delete FileBrowser's '{SERVICE_USER}' service account.")
+        response = self._call("DELETE", "/files/api/users", params={"username": username})
+        return response.status_code != 404
